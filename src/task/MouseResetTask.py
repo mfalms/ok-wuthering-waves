@@ -1,9 +1,7 @@
 import math
 
-import win32api
-from qfluentwidgets import FluentIcon
-
 from ok import TriggerTask, Logger
+from src.task.task_icons import task_icon
 
 logger = Logger.get_logger(__name__)
 
@@ -13,30 +11,32 @@ class MouseResetTask(TriggerTask):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.default_config = {'_enabled': True}
-        self.group_name = "Diagnosis"
-        self.group_icon = FluentIcon.ROBOT
         self.trigger_interval = 10
-        self.name = "Prevent Wuthering Waves from moving the mouse"
+        self.name = "🖱️ Prevent Wuthering Waves from moving the mouse"
+        self.icon = task_icon('settings')
         self.description = "Turn on if you mouse jumps around"
-        self.icon = FluentIcon.MOVE
-        self.running_reset = False
         self.mouse_pos = None
 
+    def enable(self):
+        super().enable()
+        self.run()
+
     def run(self):
-        if self.is_browser():
+        if not self.enabled or self.is_browser():
             return
+        logger.debug('schedule mouse reset')
+        self.post_mouse_reset(0.01)
+
+    def post_mouse_reset(self, delay):
         if self.enabled:
-            if not self.running_reset:
-                logger.info('start mouse reset')
-                self.running_reset = True
-                self.handler.post(self.mouse_reset, 0.01)
-        else:
-            self.running_reset = False
+            self.handler.post(self.mouse_reset, delay, remove_existing=True)
 
     def mouse_reset(self):
-        if self.is_browser():
+        if not self.enabled or self.is_browser():
             return
         try:
+            import win32api
+
             current_position = win32api.GetCursorPos()
             if self.mouse_pos and self.hwnd and self.hwnd.exists and not self.hwnd.visible and self.executor.interaction and self.executor.interaction.capture:
                 center_pos = self.executor.interaction.capture.get_abs_cords(self.width_of_screen(0.5),
@@ -53,11 +53,9 @@ class MouseResetTask(TriggerTask):
                     logger.info(f'move mouse back {self.mouse_pos}')
                     win32api.SetCursorPos(self.mouse_pos)
                     self.mouse_pos = self.mouse_pos
-                    if self.enabled:
-                        self.handler.post(self.mouse_reset, 1)
+                    self.post_mouse_reset(1)
                     return
             self.mouse_pos = current_position
-            if self.enabled:
-                return self.handler.post(self.mouse_reset, 0.002)
+            self.post_mouse_reset(0.002)
         except Exception as e:
             logger.error('mouse_reset exception', e)

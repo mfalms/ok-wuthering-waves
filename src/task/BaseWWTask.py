@@ -2,11 +2,13 @@ import math
 import re
 import time
 from datetime import datetime, timedelta
+from typing import List
 
 import numpy as np
 
-from ok import BaseTask, Logger, find_boxes_by_name, og, find_color_rectangles, mask_white
+from ok import BaseTask, Logger, find_boxes_by_name, og, find_color_rectangles, mask_white, Box
 from ok import CannotFindException
+from ok.core.events import communicate
 import cv2
 
 from src.Labels import Labels
@@ -15,12 +17,25 @@ from src.scene.WWScene import WWScene
 logger = Logger.get_logger(__name__)
 number_re = re.compile(r'(\d+)')
 stamina_re = re.compile(r'(\d+)/(\d+)')
+LOGIN_TEXTS = ["登录", re.compile('Log|点击连接|Click to Connect', re.IGNORECASE), '登入']
+CONNECT_TEXT = re.compile(r'點擊連線|點擊連接|点击连接|Click\s+to\s+Connect', re.IGNORECASE)
+LOGIN_CLICK_SETTLE_TIME = 4  # seconds; keep below AutoLoginTask trigger_interval (5) so triggers don't overlap
+RECHALLENGE_TEXT = re.compile(r'^\s*(?:重新挑战|重新挑戰|再次挑战|再次挑戰|Rechallenge)\s*$', re.IGNORECASE)
+# 云游戏网页弹窗, 如 【云服务错误：1020】检测到您已长时间未进行操作，已和服务器断开连接。
+# 1020 弹窗按钮是"退出游戏", 4012 只有"确定"; 两者都会回到云游戏首页。
+CLOUD_DISCONNECT_TEXTS = re.compile(r'云服务错误|服务器断开|断开连接')
+CLOUD_EXIT_GAME_TEXTS = re.compile(r'^(退出游戏|确定)$')
+CLOUD_RELOGIN_TIMEOUT = 600
 f_white_color = {
     'r': (235, 255),  # Red range
     'g': (235, 255),  # Green range
     'b': (235, 255)  # Blue range
 }
 processed_feature = False
+WIDE_MODE_UI_SCALE = 0.75
+# 编队界面的判据。team_close 是可交互按钮, 鼠标悬停时会放大变形, 匹配分数掉到 0.62;
+# team_start_challenge 在同一帧不随悬停变化, 且下一步本来就要点它。
+TEAM_SCREEN_FEATURES = ('team_start_challenge', 'team_close')
 
 
 class BaseWWTask(BaseTask):
@@ -28,14 +43,20 @@ class BaseWWTask(BaseTask):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.pick_echo_config = self.get_global_config('Pick Echo Config')
         self.monthly_card_config = self.get_global_config('Monthly Card Config')
         self.char_config = self.get_global_config('Character Config')
-        self.key_config = self.get_global_config('Game Hotkey Config')  # 游戏热键配置
+        self.key_config = self.get_global_config('Game Hotkey')  # 游戏热键配置
         self.next_monthly_card_start = 0
-        self._logged_in = False
+        self.login_screen_visible = False
         self.scene: WWScene | None = None
-        self.tacet_scroll_x = 2490 / 2560
+
+    @property
+    def logged_in(self):
+        return og.my_app.logged_in
+
+    @logged_in.setter
+    def logged_in(self, value):
+        og.my_app.logged_in = value
 
     def is_open_world_auto_combat(self):
         from src.task.AutoCombatTask import AutoCombatTask
@@ -50,7 +71,7 @@ class BaseWWTask(BaseTask):
 
     def zoom_map(self, esc=True):
         if not self.map_zoomed:
-            self.log_info('zoom map to max')
+            self.log_info(self.tr('zoom map to max'))
             self.map_zoomed = True
             self.send_key('m', after_sleep=1)
             self.click_relative(0.94, 0.33, after_sleep=0.5)
@@ -106,6 +127,9 @@ class BaseWWTask(BaseTask):
                                          name='search_dialog')
         return f_search_box
 
+    def find_f_with_claim_text(self):
+        return self.find_f_with_text(target_text=[re.compile('领取|領取|Claim', re.IGNORECASE)])
+
     def find_f_with_text(self, target_text=None):
         f = self.find_one(Labels.pick_up_f_hcenter_vcenter, box=self.f_search_box, threshold=0.8)
         if not f:
@@ -125,7 +149,7 @@ class BaseWWTask(BaseTask):
             return None
 
         if target_text:
-            search_text_box = f.copy(x_offset=f.width * 5, width_offset=f.width * 7, height_offset=4.5 * f.height,
+            search_text_box = f.copy(x_offset=f.width * 5.2, width_offset=f.width * 6, height_offset=4.5 * f.height,
                                      y_offset=-0.8 * f.height, name='search_text_box')
             text = self.ocr(box=search_text_box, match=target_text)
             logger.debug(f'found f with text {text}, target_text {target_text}')
@@ -231,7 +255,7 @@ class BaseWWTask(BaseTask):
                 last_target = treasure_icon
             if last_target is None:
                 next_direction = self.opposite_direction(last_direction)
-                self.log_info('find_function not found, change to opposite direction')
+                self.log_info(self.tr('find_function not found, change to opposite direction'))
             else:
                 x, y = last_target.center()
                 y = max(0, y - self.height_of_screen(y_offset))
@@ -263,11 +287,11 @@ class BaseWWTask(BaseTask):
                     self.send_key_down(next_direction)
             if running:
                 if not self.find_one('on_the_wall', threshold=0.7):
-                    self.log_info('not on the wall, stop running')
+                    self.log_info(self.tr('not on the wall, stop running'))
                     self.mouse_up(key='right')
             else:
                 if next_direction == 'w' and self.find_one('on_the_wall', threshold=0.7):
-                    self.log_info('on the wall, start running')
+                    self.log_info(self.tr('on the wall, start running'))
                     running = True
                     self.mouse_down(key='right')
                     self.sleep(0.1)
@@ -328,10 +352,11 @@ class BaseWWTask(BaseTask):
         return "w" if delta_y > 0 else "s"
 
     def find_treasure_icon(self):
-        return self.find_one('treasure_icon', box=self.box_of_screen(0.18, 0.1, 0.82, 0.81), threshold=0.8,
+        return self.find_one('treasure_icon', box=self.box_of_screen(0.03, 0.1, 0.97, 0.81, hcenter=True, vcenter=True),
+                             threshold=0.8,
                              target_height=720)
 
-    def click(self, x=-1, y=-1, move_back=False, name=None, interval=-1, move=True, down_time=0.01, after_sleep=0,
+    def click(self, x=-1, y=-1, move_back=False, name=None, interval=-1, move=False, down_time=0.01, after_sleep=0,
               key="left"):
         if x == -1 and y == -1:
             x = self.width_of_screen(0.5)
@@ -410,29 +435,31 @@ class BaseWWTask(BaseTask):
         self.info_set('back_up_stamina', back_up)
         return current, back_up, current + back_up
 
-    def use_stamina(self, once, must_use=0):
+    def use_stamina(self, once=60, must_use=0):
         self.sleep(1)
         current, back_up, total = self.get_stamina()
-        y = 0.62
         if current >= once * 2:
             used = once * 2
-            x = 0.67
+            use_double = True
             logger.info(f"当前体力大于等于双倍, {current} >= {once * 2}")
         elif must_use > once and total >= once * 2:
             used = once * 2
-            x = 0.67
+            use_double = True
             logger.info(f"当前加备用大于日常剩余所需, 使用双倍, {must_use} >= {once} and {total} >= {once * 2}")
         else:
             used = once
-            x = 0.32
+            use_double = False
             logger.info(f"使用单倍体力")
-        self.click(x, y, after_sleep=0.5)
+        if use_double:
+            btn = self.click_dialog_right_button()
+        else:
+            btn = self.click_dialog_left_button()
         if self.wait_feature('gem_add_stamina', horizontal_variance=0.4, vertical_variance=0.05,
-                             time_out=1):  # 看是否需要使用备用体力
-            self.click(0.70, 0.71, after_sleep=0.5)  # 点击确认
-            self.click(0.70, 0.71, after_sleep=1)
-            self.back(after_sleep=0.5)
-            self.click(x, y, after_sleep=0.5)
+                             time_out=2, settle_time=0.5):  # 看是否需要使用备用体力
+            self.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)  # 点击确认
+            self.click_relative(0.70, 0.71, hcenter=True, after_sleep=1)
+            self.back(after_sleep=1)
+            self.click(btn, after_sleep=1)
 
         current -= used
         must_use -= used
@@ -465,7 +492,7 @@ class BaseWWTask(BaseTask):
             self.mouse_up(key='right')
         if not f_found:
             if raise_if_not_found:
-                raise CannotFindException('cant find the f to enter')
+                raise CannotFindException(self.tr('cant find the f to enter'))
             else:
                 logger.warning(f"can't find the f to enter")
                 return False
@@ -496,7 +523,7 @@ class BaseWWTask(BaseTask):
             self.mouse_up(key='right')
 
         if raise_if_not_found and not result:
-            raise Exception('wait condition failed while walking')
+            raise Exception(self.tr('wait condition failed while walking'))
         return result
 
     def is_moving(self):
@@ -510,13 +537,8 @@ class BaseWWTask(BaseTask):
             logger.info(f"handle_claim_button found a claim reward")
             return True
 
-    def handle_claim_button_now(self):
-        if self.has_claim():
-            self.sleep(0.5)
-            self.send_key('esc')
-            self.sleep(0.2)
-            logger.info(f"handle_claim_button_now found a claim reward")
-            return True
+    def has_claim_stamina(self):
+        return not self.in_team()[0] and self.find_one('claim_stamina_sign')
 
     def has_claim(self):
         return not self.in_team()[0] and self.find_one('claim_cancel_button_hcenter_vcenter', horizontal_variance=0.05,
@@ -573,7 +595,7 @@ class BaseWWTask(BaseTask):
 
     def pick_f(self, handle_claim=True):
         if self.find_one('pick_up_f_hcenter_vcenter', box=self.f_search_box, threshold=0.8):
-            self.send_key('f', after_sleep=0.8)
+            self.send_key('f', after_sleep=1)
             if not handle_claim:
                 return True
             if not self.handle_claim_button():
@@ -585,7 +607,7 @@ class BaseWWTask(BaseTask):
                           threshold=0.8)
         if not f:
             return False
-        dialog_search = f.copy(x_offset=f.width * 3, width_offset=f.width * 2, height_offset=f.height * 2,
+        dialog_search = f.copy(x_offset=f.width * 3, width_offset=f.width * 1.8, height_offset=f.height * 2,
                                y_offset=-f.height,
                                name='search_dialog')
         dialog_3_dots = self.find_feature('dialog_3_dots', box=dialog_search,
@@ -593,10 +615,10 @@ class BaseWWTask(BaseTask):
         return bool(dialog_3_dots)
 
     def walk_to_treasure(self, send_f=True, raise_if_not_found=True):
-        self.log_info('start walk_to_treasure')
-        if not self.walk_to_box(self.find_treasure_icon, end_condition=self.find_f_with_text):
+        self.log_info(self.tr('start walk_to_treasure'))
+        if not self.walk_to_box(self.find_treasure_icon, end_condition=self.find_f_with_claim_text):
             if not self.walk_to_box(self.find_treasure_icon, end_condition=self.find_f_with_text):
-                raise Exception(f'can not walk to treasure!')
+                raise Exception(self.tr('can not walk to treasure!'))
         if send_f:
             self.walk_until_f(time_out=2, backward_time=0, raise_if_not_found=raise_if_not_found)
         self.sleep(1)
@@ -615,7 +637,7 @@ class BaseWWTask(BaseTask):
             max_echo_count = max(max_echo_count, len(echos))
             self.log_debug(f'max_echo_count {max_echo_count}')
             if echos:
-                self.log_info(f'yolo found echo {echos}')
+                self.log_info(self.tr('yolo found echo {echos}').format(echos=echos))
                 # return self.walk_to_box(self.find_echos, time_out=15, end_condition=self.pick_echo), max_echo_count > 1
                 return self.walk_to_yolo_echo(update_function=update_function, time_out=time_out), max_echo_count > 1
             if use_color:
@@ -669,64 +691,157 @@ class BaseWWTask(BaseTask):
         success = self.wait_until(self.in_team_and_world, time_out=time_out, raise_if_not_found=raise_if_not_found,
                                   post_action=lambda: self.back(after_sleep=2) if esc else None)
         if success:
-            self.sleep(0.1)
+            self.sleep(0.5)
         return success
+
+    def esc_world_confirm(self, send_esc=True):
+        if send_esc:
+            self.send_key('esc', after_sleep=1)
+        self.click_dialog_right_button()
+        self.wait_in_team_and_world(time_out=120)
+
+    def click_dialog_right_button(self):
+        confirm = self.find_one([
+            Labels.confirm_btn_hcenter_vcenter,
+            Labels.confirm_btn_highlight_hcenter_vcenter,
+        ])
+        if not confirm:
+            raise CannotFindException(self.tr("can't find dialog right button"))
+        self.click(confirm, after_sleep=2)
+        return confirm
+
+    def esc_cancel(self, send_esc=True):
+        if send_esc:
+            self.send_key('esc', after_sleep=1)
+        self.click_dialog_left_button()
+        self.wait_in_team_and_world(time_out=120)
+
+    def click_dialog_left_button(self) -> Box:
+        cancel = self.find_one([
+            Labels.cancel_button_hcenter_vcenter,
+            Labels.cancel_button_highlight_hcenter_vcenter,
+        ])
+        if not cancel:
+            raise CannotFindException(self.tr("can't find dialog left button"))
+        self.click(cancel, after_sleep=2)
+        return cancel
 
     def ensure_main(self, esc=True, time_out=30):
         self.info_set('current task', f'wait main esc={esc}')
-        if not self._logged_in:
+        self.login_screen_visible = False
+        if not self.logged_in:
             time_out = 600
         if not self.wait_until(lambda: self.is_main(esc=esc), time_out=time_out, raise_if_not_found=False):
-            raise Exception('Please start in game world and in team!')
+            if not self.logged_in:
+                # A nested DailyTask shares the outer scheduled task's executor.
+                active_task = self.executor.current_task
+                if active_task is not None and active_task.exit_after_task:
+                    # Let the executor report the failure and save its screenshot first.
+                    self.executor.submit(communicate.quit.emit, name='quit after login timeout')
+                if self.login_screen_visible:
+                    raise CannotFindException(self.tr('Timed out on the game login screen.'))
+            raise Exception(self.tr('Please start in game world and in team!'))
         self.sleep(0.5)
         self.info_set('current task', f'in main esc={esc}')
 
     def is_main(self, esc=True):
         if self.in_team_and_world():
-            self._logged_in = True
+            self.logged_in = True
+            if self.in_realm():
+                self.esc_world_confirm()
             return True
+        if self.wait_login() or self.login_screen_visible:
+            return False
         if self.handle_monthly_card():
-            return True
-        if self.wait_login():
-            return True
+            return False
+        if self.handle_cloud_disconnect():
+            return self.in_team_and_world()
         if esc:
+            self.log_debug('main esc')
             self.back(after_sleep=2)
+            return False
+
+    def find_cloud_disconnect(self):
+        """云游戏断线弹窗: 返回 '退出游戏' 按钮, 否则 None。"""
+        if not self.is_browser():
+            return None
+        texts = self.ocr(box=self.box_of_screen(0.2, 0.25, 0.8, 0.75, hcenter=True, vcenter=True),
+                         name='cloud_disconnect', log=self.debug)
+        if not self.find_boxes(texts, match=CLOUD_DISCONNECT_TEXTS):
+            return None
+        return self.find_boxes(texts, match=CLOUD_EXIT_GAME_TEXTS) or None
+
+    def handle_cloud_disconnect(self):
+        """云游戏断线(如长时间无操作的 1020/4012 错误)后退出到云游戏首页, 再点进入游戏重新登录。"""
+        exit_game = self.find_cloud_disconnect()
+        if not exit_game:
+            return False
+        self.log_info(self.tr('Cloud game disconnected, re-entering the game'), notify=True)
+        self.click(exit_game[0], after_sleep=3)
+        self.logged_in = False
+        # wait_login 在云游戏首页点击"进入游戏", 进游戏后处理登录/月卡, 回到大世界后返回 True
+        self.wait_until(self.wait_login, time_out=CLOUD_RELOGIN_TIMEOUT, raise_if_not_found=True,
+                        settle_time=1)
+        return True
 
     def wait_login(self):
-        if not self._logged_in:
+        self.login_screen_visible = False
+        if not self.logged_in:
             if self.in_team_and_world():
+                self.logged_in = True
                 return True
             self.handle_monthly_card()
+            if login_close := self.find_one('login_close', horizontal_variance=0.15, vertical_variance=0.1):
+                self.click(login_close, after_sleep=1)
+                self.log_info(self.tr('Close the notice!'))
+                return False
             texts = self.ocr(log=self.debug)
-            if login := self.find_boxes(texts, boundary=self.box_of_screen(0.3, 0.3, 0.7, 0.7), match="登录"):
-                if not self.find_boxes(texts, boundary=self.box_of_screen(0.3, 0.3, 0.7, 0.7), match="+86"):
-                    self.click(login, after_sleep=1)
-                    self.log_info('点击登录按钮!')
+
+            login_box = self.box_of_screen(0.3, 0.3, 0.7, 0.7, hcenter=True, vcenter=True)
+            if login := self.find_boxes(texts,
+                                        boundary=login_box,
+                                        match=LOGIN_TEXTS):
+                self.login_screen_visible = True
+                if not self.find_boxes(texts, boundary=login_box, match="+86"):
+                    # the game may be auto logging in with saved credentials, wait and
+                    # confirm the login button is still there before clicking (#1356)
+                    self.sleep(LOGIN_CLICK_SETTLE_TIME)
+                    texts = self.ocr(log=self.debug)
+                    login = self.find_boxes(texts, boundary=login_box,
+                                            match=LOGIN_TEXTS)
+                    self.login_screen_visible = bool(login)
+                    if login and not self.find_boxes(texts, boundary=login_box,
+                                                     match="+86"):
+                        self.click(login, after_sleep=1)
+                        self.log_info(self.tr('Click the Login button!'))
                 return False
-            if agree := self.find_boxes(texts, boundary=self.box_of_screen(0.3, 0.3, 0.7, 0.7), match="同意"):
+            if agree := self.find_boxes(texts, boundary=login_box, match="同意"):
                 self.log_debug(f'found agree {agree}')
-                if self.find_boxes(texts, boundary=self.box_of_screen(0.3, 0.3, 0.7, 0.7), match=re.compile("隐私")):
+                if self.find_boxes(texts, boundary=login_box, match=re.compile("隐私")):
                     self.click(agree, after_sleep=1)
-                    self.log_info('点击同意按钮!')
+                    self.log_info(self.tr('Click the Agree button!'))
                 return False
-            if self.find_boxes(texts, match=re.compile("游戏即将重启")):
-                self.log_info('游戏更新成功, 游戏即将重启')
-                self.click(self.find_boxes(texts, match="确认"), after_sleep=60)
+            if self.find_boxes(texts, match=[re.compile("游戏即将重启"), re.compile('遊戲即將重啟')]):
+                self.sleep(0.2)
+                self.log_info(self.tr('Game update completed; the game will restart'))
+                self.click(self.find_boxes(texts, match=["确认", "確認"]), after_sleep=60)
                 result = self.start_device()
-                self.log_info(f'start_device end {result}')
+                self.log_info(self.tr('start_device end {result}').format(result=result))
                 self.sleep(30)
                 return False
 
             if start := self.find_boxes(texts, boundary='bottom_right', match=["开始游戏", re.compile("进入游戏")]):
-                if not self.find_boxes(texts, boundary='bottom_right', match="登录"):
+                if not self.find_boxes(texts, boundary='bottom_right', match=LOGIN_TEXTS):
                     self.click(start)
-                    self.log_info(f'点击开始游戏! {start}')
+                    self.log_info(self.tr('Click Start Game! {start}').format(start=start))
                     return False
-
-            if login_account := self.find_boxes(texts, match=re.compile("Windows.{0,3}Product", re.IGNORECASE)):
-                self.log_info(f'wait_login {login_account}')
-                self.click(0.5, 0.5, after_sleep=3)
-                return False
+            if switch_login := self.find_one(Labels.switch_account, vertical_variance=0.1, threshold=0.7):
+                if boxes := self.find_boxes(texts, boundary=self.box_of_screen(0.37, 0.63, 0.63, 0.99, hcenter=True,
+                                                                               vcenter=True)):
+                    self.login_screen_visible = bool(self.find_boxes(boxes, match=CONNECT_TEXT))
+                    self.log_info(self.tr('wait_login {switch_login} {boxes}').format(switch_login=switch_login, boxes=boxes))
+                    self.click_relative(0.503, 0.926, hcenter=True, vcenter=True, after_sleep=3)
+                    return False
 
     def in_team_and_world(self):
         return self.in_team()[
@@ -785,7 +900,7 @@ class BaseWWTask(BaseTask):
         box = self.get_box_by_name('box_minimap')
         target = self.find_one(feature, box=box, threshold=threshold)
         if not target:
-            self.log_info(f'Can not find {feature} on minimap')
+            self.log_info(self.tr('Can not find {feature} on minimap').format(feature=feature))
             return None
         else:
             self.log_debug(f'found {box} on minimap')
@@ -794,7 +909,7 @@ class BaseWWTask(BaseTask):
         direction_angle = calculate_angle_clockwise(box, target)
         my_angle = self.get_my_angle()
         to_turn = self.get_angle_between(my_angle, direction_angle)
-        self.log_info(f'angle: {my_angle}, to_turn: {to_turn}')
+        self.log_info(self.tr('angle: {my_angle}, to_turn: {to_turn}').format(my_angle=my_angle, to_turn=to_turn))
         return to_turn
 
     def _stop_movement(self, current_direction):
@@ -848,7 +963,7 @@ class BaseWWTask(BaseTask):
 
         # 4. Change direction if needed
         if current_direction != new_direction:
-            self.log_info(f'changed direction {angle} {current_direction} -> {new_direction}')
+            self.log_info(self.tr('changed direction {angle} {current_direction} -> {new_direction}').format(angle=angle, current_direction=current_direction, new_direction=new_direction))
             if current_direction:
                 self.mouse_up(key='right')
                 self.send_key_up(current_direction)
@@ -880,7 +995,7 @@ class BaseWWTask(BaseTask):
             else:
                 exist_count += 1
         if exist_count == 2 or exist_count == 1:
-            self._logged_in = True
+            self.logged_in = True
             return True, current, exist_count + 1
         else:
             return False, -1, exist_count + 1
@@ -888,14 +1003,14 @@ class BaseWWTask(BaseTask):
         # Function to check if a component forms a ring
 
     def find_monthly_card(self):
-        return self.find_one('monthly_card', threshold=0.8)
+        return self.find_one('monthly_card', threshold=0.65, horizontal_variance=0.05, vertical_variance=0.05)
 
     def handle_monthly_card(self):
         monthly_card = self.find_monthly_card()
         # self.screenshot('monthly_card1')
         if monthly_card is not None:
             # self.screenshot('monthly_card1')
-            self.log_info('monthly_card found click')
+            self.log_info(self.tr('monthly_card found click'))
             self.click_relative(0.50, 0.89)
             self.sleep(2)
             # self.screenshot('monthly_card2')
@@ -925,28 +1040,52 @@ class BaseWWTask(BaseTask):
         self.send_key_up('alt')
         self.sleep(0.5)
 
-    def openF2Book(self, feature="gray_book_all_monsters", opened=False):
+    def open_boss_book(self, name, after_sleep=2):
+        self.log_info(self.tr('open_boss_book {name}').format(name=name))
+        x = 0.24
+        self.sleep(0.4)
+        if name == 'ningsu':
+            y = 0.4
+        elif name == 'moni':
+            y = 0.3
+        elif name == 'qiangdi':
+            y = 0.49
+        elif name == 'wuyin':
+            y = 0.73
+        elif name == 'zhange':
+            y = 0.61
+        elif name == 'canxiang':
+            y = 0.83
+        elif name == 'mengyan':
+            self.click_relative(0.356, 0.882, after_sleep=after_sleep)
+            y = 0.86
+        else:
+            raise Exception(self.tr('unknown_lang {name}').format(name=name))
+        self.click_relative(x, y, after_sleep=after_sleep, name=name)
+
+    def openF2Book(self, feature="gray_book_all_monsters"):
         if hasattr(self, 'reset_to_false'):
             self.reset_to_false('opening book')
-        if not opened:
-            self.log_info('click f2 to open the book')
-            if self.in_team_and_world():
-                self.log_info('send mouse key to open the book')
-                self.send_key_down('alt')
-                self.sleep(0.05)
-                self.click_relative(0.77, 0.05)
-                self.sleep(0.02)
-                self.send_key_up('alt')
-                self.sleep(3)
-            if self.in_team_and_world():
-                self.send_key('f2', after_sleep=3)
-                self.log_info('send f2 key to open the book failed, use f2')
-
+        self.ensure_main()
+        book_key = self.key_config.get('Guidebook Key', self.key_config.get('索拉指南', 'f2'))
+        self.log_info(self.tr('click {book_key} to open the book').format(book_key=book_key))
+        if self.in_team_and_world():
+            self.send_key(book_key, after_sleep=4)
+            self.log_info(self.tr('send {book_key} key to open').format(book_key=book_key))
+        if self.in_team_and_world():
+            self.log_info(self.tr('send f2 key mouse key to open the book'))
+            self.send_key_down('alt')
+            self.sleep(0.05)
+            self.click_relative(0.77, 0.05)
+            self.sleep(0.02)
+            self.send_key_up('alt')
+            self.sleep(4)
         gray_book_boss = self.wait_book(feature)
-        self.sleep(0.8)
         if not gray_book_boss:
-            self.log_error("can't find gray_book_boss, make sure f2 is the hotkey for book", notify=True)
-            raise Exception("can't find gray_book_boss, make sure f2 is the hotkey for book")
+            self.log_error(self.tr("can't find gray_book_boss, make sure f2 is the hotkey for book"), notify=True)
+            raise Exception(self.tr("can't find gray_book_boss, make sure f2 is the hotkey for book"))
+        self.sleep(2)
+        self.click_box(gray_book_boss, after_sleep=1.5)
         return gray_book_boss
 
     def click_traval_button(self):
@@ -954,6 +1093,8 @@ class BaseWWTask(BaseTask):
             if self.find_one(feature_name, threshold=0.7):
                 self.sleep(0.5)
                 feature = self.find_one(feature_name, threshold=0.7)
+                if not feature:
+                    continue
                 self.click(feature, after_sleep=1)
                 if feature.name == 'fast_travel_custom':
                     if confirm := self.wait_feature(
@@ -963,12 +1104,67 @@ class BaseWWTask(BaseTask):
                             time_out=2):
                         self.click(0.49, 0.55, after_sleep=0.5)  # 点击不再提醒
                         self.click(confirm, after_sleep=0.5)
-                        self.wait_click_feature(
-                            ['confirm_btn_hcenter_vcenter', 'confirm_btn_highlight_hcenter_vcenter'],
-                            relative_x=-1, raise_if_not_found=False,
-                            threshold=0.6,
-                            time_out=1)
+                        self.click_confirm()
+                if feature.name != 'remove_custom':
+                    self.wait_click_skip_dialog_confirm()
                 return True
+
+    def click_confirm(self, timeout=1):
+        self.wait_click_feature(
+            ['confirm_btn_hcenter_vcenter', 'confirm_btn_highlight_hcenter_vcenter'],
+            relative_x=-1, raise_if_not_found=False,
+            threshold=0.6,
+            time_out=1)
+
+    def click_skip_dialog_confirm(self):
+        skip_dialog_confirm = self.find_one(
+            ['confirm_btn_hcenter_vcenter', 'confirm_btn_highlight_hcenter_vcenter'],
+            horizontal_variance=0.1,
+            vertical_variance=0.1,
+        )
+        if not skip_dialog_confirm:
+            return False
+
+        skip_dialog_check = self.find_one(
+            'skip_dialog_check',
+            horizontal_variance=0.1,
+            vertical_variance=0.1,
+        )
+        if not skip_dialog_check:
+            check_feature = self.get_feature_by_name('skip_dialog_check')
+            wide_check_template = cv2.resize(
+                check_feature.mat,
+                (0, 0),
+                fx=WIDE_MODE_UI_SCALE,
+                fy=WIDE_MODE_UI_SCALE,
+                interpolation=cv2.INTER_AREA,
+            )
+            skip_dialog_check = self.find_one(
+                'skip_dialog_check',
+                box=self.box_of_screen(0.35, 0.45, 0.55, 0.65),
+                template=wide_check_template,
+            )
+        if not skip_dialog_check:
+            return False
+
+        logger.info('confirm dialog exists, click confirm')
+        self.sleep(0.5)
+        self.click(skip_dialog_check)
+        self.sleep(0.5)
+        self.click(skip_dialog_confirm)
+        self.sleep(0.2)
+        return True
+
+    def wait_click_skip_dialog_confirm(self, time_out=3):
+        return self.wait_until(
+            self.click_skip_dialog_confirm,
+            time_out=time_out,
+            raise_if_not_found=False,
+        )
+
+    def click_team_challenge(self):
+        self.wait_click_feature('team_start_challenge', raise_if_not_found=True, click_after_delay=0.5, after_sleep=1)
+        self.wait_click_skip_dialog_confirm()
 
     def wait_click_travel(self):
         self.wait_until(self.click_traval_button, raise_if_not_found=True, time_out=10)
@@ -989,41 +1185,89 @@ class BaseWWTask(BaseTask):
             self.send_key('esc')
             self.sleep(1)
             if not self.in_team()[0]:
-                raise Exception('must be in game world and in teams')
+                raise Exception(self.tr('must be in game world and in teams'))
         return True
 
-    def click_on_book_target(self, serial_number: int, total_number: int):
-        double_bar_top = 333 / 1440
-        bar_top = 268 / 1440
-        bar_bottom = 1259 / 1440
-        container_max_rows = 5
-        default_container_display = 398 / 992 * 12
-        index = serial_number - 1
+    def _find_book_scroll_top(self):
+        box = self.box_of_screen(0.969, 0.191, 0.978, 0.271, name="bar")
+        self.draw_boxes(boxes=box, color="blue")
+        min_width = self.width_of_screen(5 / 2560)
+        min_height = self.height_of_screen(10 / 1440)
+        boxes = find_color_rectangles(self.frame, book_bar_color, min_width, min_height, threshold=0.8, box=box)
+        if not boxes:
+            return 424 / 2160
+        bar = boxes[0]
+        self.draw_boxes(boxes=bar, color="red")
+        return bar.y / self.height
+
+    def click_on_book_target(self, serial_number: int, total_number: int, structure: list[int] = None):
+        def get_cross_count(structure, sn):
+            current_sum = 0
+            cross_count = 0
+            for s in structure:
+                current_sum += s
+                if sn > current_sum:
+                    cross_count += 1
+                else:
+                    break
+            return cross_count
+
+        self.sleep(0.5)
+        bar_bottom = 0.8806
+        bar_x = 0.9730
+        header_h = 0.028  # calibrated header height (~40px @1440), replaces separator=0.01
+        cross_count = 0
+        container_max_rows = 4
+        target_index = -1
+
+        bar_top = self._find_book_scroll_top()
+
         if serial_number <= container_max_rows:
-            x = 0.88
-            y = 0.28
-            height = (0.85 - 0.28) / 4
-            y += height * index
-            self.click_relative(x, y, after_sleep=1)
+            target_index = serial_number - 1
         else:
-            min_width = self.width_of_screen(475 / 2560)
-            min_height = self.height_of_screen(40 / 1440)
-            double = find_color_rectangles(self.frame, double_drop_color, min_width, min_height,
-                                           box=self.box_of_screen(1990 / 2560, 170 / 1440, 2500 / 2560, 245 / 1440))
-            if double:
-                logger.info(f'double drop!')
-                bar_top = double_bar_top
-                self.draw_boxes('double_drop', double, color='blue')
-            gap_per_index = (bar_bottom - bar_top) / total_number
-            y = gap_per_index * (serial_number - container_max_rows + default_container_display) + bar_top
-            self.click_relative(self.tacet_scroll_x, y)
-            logger.info(f'scroll to target')
-            btns = self.find_feature('boss_proceed', box=self.box_of_screen(0.94, 0.6, 0.97, 0.88), threshold=0.8)
-            if btns is None:
-                raise Exception("can't find boss_proceed")
-            bottom_btn = max(btns, key=lambda box: box.y)
-            self.click_box(bottom_btn, after_sleep=1)
-        self.wait_feature(['fast_travel_custom', 'gray_teleport', 'remove_custom'], time_out=10, settle_time=0.5)
+            calib_cross = get_cross_count(structure, serial_number) if structure else 0
+            calib_container_h = (bar_bottom - bar_top - (len(structure) - 1) * header_h) if structure else (
+                        bar_bottom - bar_top)
+            calib_item_h = calib_container_h / total_number if total_number else 0
+            calib_y = min(bar_top + calib_item_h * serial_number + calib_cross * header_h, bar_bottom)
+            to_click_y = calib_y
+            item_h = calib_item_h
+            self.click(bar_x, to_click_y, after_sleep=1)
+        btns = self.find_feature('boss_proceed', box=self.box_of_screen(0.9113, 0.229, 0.9613, 0.861), threshold=0.8)
+        # adaptive retry: closed-loop correction for residual underscroll (found 3/4 with low max_y)
+        if not target_index > -1 and btns and len(btns) in (3, 4) and structure and serial_number > container_max_rows:
+            max_y = max(b.y / self.height for b in btns)
+            if max_y < 0.73:
+                retry_y = min(to_click_y + item_h * 0.55, bar_bottom) if 'item_h' in locals() and item_h else min(
+                    to_click_y + 0.018, bar_bottom)
+                self.click(bar_x, retry_y, after_sleep=1)
+                btns = self.find_feature('boss_proceed', box=self.box_of_screen(0.9113, 0.229, 0.9613, 0.861),
+                                         threshold=0.8)
+        if not btns:
+            raise Exception(self.tr("can't find boss_proceed"))
+        if target_index > -1:
+            if target_index < len(btns):
+                target = btns[target_index]
+            else:
+                # Fallback: not enough visible rows, scroll with calibrated header
+                calib_cross2 = get_cross_count(structure, serial_number) if structure else 0
+                calib_h2 = (bar_bottom - bar_top - (len(structure) - 1) * header_h) if structure else (
+                            bar_bottom - bar_top)
+                calib_y2 = min(bar_top + (calib_h2 / total_number) * serial_number + calib_cross2 * header_h,
+                               bar_bottom) if total_number else bar_bottom
+                self.click(bar_x, calib_y2, after_sleep=1)
+                btns = self.find_feature('boss_proceed', box=self.box_of_screen(0.9113, 0.229, 0.9613, 0.861),
+                                         threshold=0.8)
+                if not btns:
+                    raise Exception(self.tr("can't find boss_proceed after scroll"))
+                target = max(btns, key=lambda box: box.y)
+        else:
+            target = max(btns, key=lambda box: box.y)
+        self.draw_boxes(boxes=target, color="red")
+        self.click(target, after_sleep=1)
+        feature = self.wait_feature(['fast_travel_custom', 'gray_teleport', 'remove_custom', *TEAM_SCREEN_FEATURES],
+                                    time_out=10, settle_time=0.5, raise_if_not_found=True)
+        return feature.name in TEAM_SCREEN_FEATURES
 
     def change_time_to_night(self):
         logger.info('change time to night')
@@ -1050,10 +1294,10 @@ class BaseWWTask(BaseTask):
         self.send_key(self.key_config.get('Jump Key'), after_sleep=after_sleep)
 
 
-double_drop_color = {
-    'r': (140, 180),  # Red range
-    'g': (120, 160),  # Green range
-    'b': (70, 110)  # Blue range
+book_bar_color = {
+    "r": (190, 255),
+    "g": (190, 255),
+    "b": (190, 255),
 }
 
 echo_color = {
@@ -1109,7 +1353,7 @@ def convert_bw(cv_image):
 
 
 lower_icon_white = np.array([210, 210, 210], dtype=np.uint8)
-upper_icon_white = np.array([244, 244, 244], dtype=np.uint8)
+upper_icon_white = np.array([255, 255, 255], dtype=np.uint8)
 
 
 def convert_dialog_icon(cv_image):
@@ -1118,7 +1362,25 @@ def convert_dialog_icon(cv_image):
     return output_image
 
 
-def binarize_for_matching(image):
+def isolate_gua_strokes(image):
+    """
+    Keeps the white strokes of Buling's hexagram glyphs (卦象 艮/震) and drops the colored halo behind them.
+
+    A pixel's minimum channel is only high when the pixel is close to white, and the top-hat keeps thin
+    bright strokes while removing the smooth glow, so plain and highlighted glyphs look the same.
+
+    Args:
+        image (np.array): The input BGR image from OpenCV.
+
+    Returns:
+        np.array: Single channel 8-bit stroke map.
+    """
+    gray = image.min(axis=2) if image.ndim == 3 else image
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    return cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+
+
+def binarize_for_matching(image, threshold=244):
     """
     Converts a colored image to a binary image based on a brightness threshold.
 
@@ -1140,5 +1402,5 @@ def binarize_for_matching(image):
     # Pixels > 239 will be set to 255 (white).
     # Pixels <= 239 will be set to 0 (black).
     # cv2.THRESH_BINARY is the type of thresholding we want.
-    _, binary_image = cv2.threshold(gray_image, 244, 255, cv2.THRESH_BINARY)
+    _, binary_image = cv2.threshold(gray_image, threshold, 255, cv2.THRESH_BINARY)
     return binary_image

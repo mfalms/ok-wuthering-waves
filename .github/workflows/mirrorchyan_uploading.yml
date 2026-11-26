@@ -3,6 +3,9 @@ name: mirrorchyan_uploading
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
 
   mirrorchyan:
@@ -11,7 +14,7 @@ jobs:
       - uses: MirrorChyan/uploading-action@v1
         with:
           filetype: latest-release
-          filename: "ok-ww-win32-China-setup.exe"
+          filename: "ok-ww-win32-China-*.7z"
           mirrorchyan_rid: okww
 
           github_token: ${{ secrets.GITHUB_TOKEN }}

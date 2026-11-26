@@ -2,44 +2,72 @@ import re
 import cv2
 import time
 
-from qfluentwidgets import FluentIcon
 import numpy as np
 
 from ok import Logger, TaskDisabledException, color_range_to_bound
-from src.task.BaseCombatTask import BaseCombatTask, white_color
+from src.task.BaseCombatTask import BaseCombatTask, CharRevivedException, white_color
 from src.task.WWOneTimeTask import WWOneTimeTask
 from ok import find_boxes_by_name
+from src.task.task_icons import task_icon
 
 logger = Logger.get_logger(__name__)
 
 
 class FarmEchoTask(WWOneTimeTask, BaseCombatTask):
+    owns_switch_healer_config = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.description = "Click Start after Entering Dungeon or Teleporting to The Boss"
-        self.name = "Farm 4C Echo in Dungeon/World"
-        self.group_name = "Farm"
-        self.group_icon = FluentIcon.SYNC
+        self.name = "🌀 Farm 4C Echo in Dungeon/World"
+        self.icon = task_icon('boss')
+        self.group_name = 'Daily Activities'
+        self.group_icon = task_icon('category-daily')
         self.default_config.update({
+            'Teleport to Boss': 'No',
+            'Boss Level': "80",
             'Boss': 'Other',
             'Repeat Farm Count': 10000,
             'Combat Wait Time': 0,
             'Echo Pickup Method': 'Walk',
             'Use Liberation': True,
+            'Switch to Healer before and after Combat': True,
+            'Which Weekly Boss to Teleport': 1,
+            'Which Boss Challenge to Teleport': 1,
+            'Which Special Nightmare to Teleport': 1,
         })
         self.config_description.update({
             'Boss': 'Select boss profile (includes Combat Wait Time)',
+            'Teleport to Boss': 'Teleport to Boss in F2 Menu',
+            'Boss Level': "Choose the Lowest that Drop a Echo",
             'Combat Wait Time': 'Wait time before each combat (seconds), overrides Boss profile if set',
             'Use Liberation': 'Do not use Liberation to Save Time',
+            'Switch to Healer before and after Combat': 'Better Chance to Keep Character Alive',
+            'Which Weekly Boss to Teleport': 'From Top to Bottom, Starting with 1',
+            'Which Boss Challenge to Teleport': 'From Top to Bottom, Starting with 1',
+            'Which Special Nightmare to Teleport': 'From Top to Bottom, Starting with 1',
         })
         self.find_echo_method = ['Yolo', 'Run in Circle', 'Walk']
+        self.config_type['Teleport to Boss'] = {'type': "drop_down",
+                                                'options': ['No', 'Weekly Challenge',
+                                                            'Boss Challenge', 'Special Nightmare'],
+                                                'sub_configs': {
+                                                    'Weekly Challenge': ['Which Weekly Boss to Teleport', 'Boss Level'],
+                                                    'Boss Challenge': ['Which Boss Challenge to Teleport',
+                                                                       'Boss Level'],
+                                                    'Special Nightmare': ['Which Special Nightmare to Teleport',
+                                                                          'Boss Level'],
+                                                }}
+        self.config_type['Boss Level'] = {'type': "drop_down", 'options': ['50', '60', '70', '80', '90'], }
         self.config_type['Echo Pickup Method'] = {'type': "drop_down", 'options': self.find_echo_method}
         self.boss_list = ['Other', 'Hyvatia', 'Fallacy of No Return', 'Sentry Construct', 'Lorelei', 'Lioness of Glory',
                           'Nightmare: Hecate', 'Fenrico', 'Nameless Explorer']
         self.config_type['Boss'] = {'type': "drop_down", 'options': self.boss_list}
-        self.icon = FluentIcon.ALBUM
         self.combat_end_condition = self.find_echos
+        self.total_weekly_number = 9
+        self.total_boss_number = 20
+        # F2 Nightmare Purification list: nightmare nests, then special nightmares
+        self.nightmare_structure = [5, 10]
         self.add_exit_after_config()
         self._has_treasure = False
         self._in_realm = False
@@ -49,6 +77,8 @@ class FarmEchoTask(WWOneTimeTask, BaseCombatTask):
         self.combat_wait_time = 0
         self.set_night = False
         self.bypass_end_wait = False
+        self._teleport_walk_result = None
+        self._just_entered_boss_realm = False
         self.boss_dict = {
             '伪作的神王': {'name': r'伪作的神王'},
             '异构武装': {'name': r'(异构武装|加尔古耶)', 'set_combat_wait': 5},
@@ -63,9 +93,18 @@ class FarmEchoTask(WWOneTimeTask, BaseCombatTask):
         self.in_realm_check(20)
         return True
 
+    def _unbuffed_non_main_target(self, current_char, candidates):
+        # 刷声骸以主C输出为主：奶没带变奏时不去切另一个没增益的奶，直接回主C
+        if current_char.is_healer:
+            candidates = [char for char in candidates if not char.is_healer]
+        return super()._unbuffed_non_main_target(current_char, candidates)
+
     def revive_action(self):
         if self._in_realm:
-            return False
+            # 副本内只有开启传送才能回到 boss，此时先退本回血，由 do_run 重新传送
+            if not self.teleport_to_boss_enabled():
+                return False
+            return super().revive_action()
         self.teleport_to_heal()
         self.run_until(lambda: False, 's', 1, running=True)
         self.teleport_to_nearest_boss()
@@ -76,7 +115,11 @@ class FarmEchoTask(WWOneTimeTask, BaseCombatTask):
         self.is_revived = True
         return True
 
-    def run(self):
+    def run(self, retries=3):
+        # 一条龙经 run_task_by_class 调用时执行器不会设置 start_time, 每小时声骸数会按 1970 年起算而恒为 0;
+        # 领奖/月卡重试会再次进入 run, 已有计数时不重新计时
+        if not self.info.get('Echo Count'):
+            self.start_time = time.time()
         WWOneTimeTask.run(self)
         self.use_liberation = self.config.get('Use Liberation')
         try:
@@ -85,95 +128,275 @@ class FarmEchoTask(WWOneTimeTask, BaseCombatTask):
             pass
         except Exception as e:
             logger.error('farm 4c error, try handle monthly card', e)
-            if self.handle_claim_button() or self.handle_monthly_card():
-                self.run()
+            # 有上限: 认不出的双按钮弹窗会被当成领奖弹窗关掉, 重进后又弹, 无限循环 (#1649)
+            if retries > 0 and (self.handle_claim_button() or self.handle_monthly_card()
+                                or self.handle_cloud_disconnect()):
+                self.run(retries - 1)
             else:
                 raise
 
-    def do_run(self):
+    def do_run(self, max_recovery_retries=3):
         count = 0
+        recovery_retries = 0
+        self.realm_entry_at_heal_point = False
         self._in_realm = self.in_realm()
         self.manage_boss_parameters()
-        self.log_info(f'in_realm: {self._in_realm}')
+        self.log_info(self.tr('in_realm: {_in_realm}').format(_in_realm=self._in_realm))
         self._farm_start_time = time.time()
         self._has_treasure = False
         self.is_revived = False
         self.init_parameters()
+        if self.teleport_to_boss_enabled():
+            self.teleport_to_configured_boss_and_prepare()
         while count < self.config.get("Repeat Farm Count", 0):
-            self.in_realm_check(60)
-            self.log_debug(f'start farming {count} {self._in_realm}')
-            if not self.is_revived:
-                self.manage_boss_interactions()
-            else:
-                self.is_revived = False
-            if not self.in_combat():
-                if self._in_realm and not self.in_world():
-                    self.send_key('esc', after_sleep=0.5)
-                    self.wait_click_feature('claim_cancel_button_hcenter_vcenter', relative_x=1,
-                                            raise_if_not_found=True,
-                                            post_action=lambda: self.send_key('esc', after_sleep=1),
-                                            settle_time=1)
-                    self.wait_in_team_and_world(time_out=120)
-                    self.sleep(1)
+            round_start_count = count
+            try:
+                self.in_realm_check(60)
+                self.log_debug(f'start farming {count} {self._in_realm}')
+                if not self.is_revived:
+                    self.manage_boss_interactions()
                 else:
-                    if self._has_treasure:
-                        self.wait_until(
-                            lambda: self.find_treasure_icon() or self.in_combat(target=True) or self.find_f_with_text(),
-                            time_out=5, raise_if_not_found=False)
-                    if not self.in_combat():
-                        self.log_info('not in combat try click restart')
-                        if self.walk_to_treasure_and_restart():
-                            self._has_treasure = True
-                            self.log_info('_has_treasure = True')
-                        self.scroll_and_click_buttons()
+                    self.is_revived = False
+                if self._just_entered_boss_realm:
+                    self._just_entered_boss_realm = False
+                elif not self.in_combat():
+                    if self._in_realm and not self.in_world():
+                        self.send_key('esc', after_sleep=0.5)
+                        self.wait_click_feature('claim_cancel_button_hcenter_vcenter', relative_x=2,
+                                                raise_if_not_found=True,
+                                                post_action=lambda: self.send_key('esc', after_sleep=1),
+                                                settle_time=1)
+                        self.wait_in_team_and_world(time_out=120)
+                        self.sleep(0.1)
+                    else:
+                        if self._has_treasure:
+                            self.wait_until(
+                                lambda: self.find_treasure_icon() or self.in_combat(
+                                    target=True) or self.find_f_with_text(),
+                                time_out=5, raise_if_not_found=False)
+                        if not self.in_combat():
+                            self.log_info(self.tr('not in combat try click restart'))
+                            if self.walk_to_treasure_and_restart():
+                                self.handle_boss_restart_after_treasure()
+                            else:
+                                self.scroll_and_click_buttons()
 
-            count += 1
-            self.log_info('start wait in combat')
-            if not self._in_realm and not self._has_treasure and not self.in_combat():
-                self.go_to_boss_minimap()
-                self.execute_treasure_hunt()
+                count += 1
+                self.log_info(self.tr('start wait in combat'))
+                if not self._in_realm and not self._has_treasure and not self.in_combat():
+                    self.go_to_boss_minimap()
+                    self.execute_treasure_hunt()
 
-            if not self.in_combat():
                 self.sleep(self.combat_wait_time)
-                self.log_info(f'combat_wait_time: {self.combat_wait_time}')
+                self.log_info(self.tr('combat_wait_time: {combat_wait_time}').format(combat_wait_time=self.combat_wait_time))
                 self.check_boss_name()
 
-            self.combat_once(wait_combat_time=0, raise_if_not_found=False)
-            if self.is_revived:
-                continue
-            if self.pick_echo():
-                logger.info(f'farm echo on the face')
-                dropped = True
-            elif self.config.get('Echo Pickup Method', "Yolo") == "Yolo":
-                dropped = \
-                    self.yolo_find_echo(turn=self._in_realm, use_color=False, time_out=self.yolo_time_out,
-                                        threshold=self.yolo_threshold)[0]
-                logger.info(f'farm echo yolo find {dropped}')
-            elif self.config.get('Echo Pickup Method', "Yolo") == "Run in Circle":
-                dropped = self.run_in_circle_to_find_echo(circle_count=2)
-                logger.info(f'farm echo walk_circle_find_echo {dropped}')
-            else:
-                dropped = self.walk_find_echo()
-                logger.info(f'farm echo walk_find_echo {dropped}')
-            self.incr_drop(dropped)
-            if not self.bypass_end_wait:
-                if dropped and not self._has_treasure:
-                    self.wait_until(self.in_combat, raise_if_not_found=False, time_out=5)
+                self.combat_once(wait_combat_time=5, raise_if_not_found=False)
+                if self.is_revived:
+                    continue
+
+                if self.pick_echo():
+                    logger.info(f'farm echo on the face')
+                    dropped = True
                 else:
-                    self.wait_until(self.in_combat, raise_if_not_found=False, time_out=1)
+                    self.middle_click(after_sleep=0.2)
+                    if self.config.get('Echo Pickup Method', "Yolo") == "Yolo":
+                        dropped = \
+                            self.yolo_find_echo(turn=self._in_realm, use_color=False, time_out=self.yolo_time_out,
+                                                threshold=self.yolo_threshold)[0]
+                        logger.info(f'farm echo yolo find {dropped}')
+                    elif self.config.get('Echo Pickup Method', "Yolo") == "Run in Circle":
+                        dropped = self.run_in_circle_to_find_echo(circle_count=2)
+                        logger.info(f'farm echo walk_circle_find_echo {dropped}')
+                    else:
+                        dropped = self.walk_find_echo()
+                        logger.info(f'farm echo walk_find_echo {dropped}')
+                self.incr_drop(dropped)
+                if not self.bypass_end_wait:
+                    if dropped and not self._has_treasure:
+                        self.wait_until(self.in_combat, raise_if_not_found=False, time_out=5)
+                    else:
+                        self.wait_until(self.in_combat, raise_if_not_found=False, time_out=1)
+            except TaskDisabledException:
+                raise
+            except CharRevivedException:
+                if not self.teleport_to_boss_enabled():
+                    raise
+                recovery_retries += 1
+                if recovery_retries >= max_recovery_retries:
+                    self.log_info(self.tr('farm 4c: exceeded recovery retries ({max_recovery_retries}), stop farming').format(max_recovery_retries=max_recovery_retries),
+                                  notify=True)
+                    return
+                self.log_info(self.tr('farm 4c: death recovered, teleport to boss again'))
+                count = round_start_count  # 死亡那一轮不计入刷取次数
+                self.is_revived = False
+                self.realm_entry_at_heal_point = True  # 恢复后站在信标上; 走大世界进本时会被重置
+                self.teleport_to_configured_boss_and_prepare()
+                continue
+            except Exception as e:
+                if self.should_reteleport_after_farm_exception():
+                    self.log_error(self.tr('Farm failed after walking into boss combat, teleporting again'), e)
+                    self.is_revived = False
+                    self.teleport_to_configured_boss_and_prepare()
+                    continue
+                raise
 
     def execute_treasure_hunt(self):
         if not self.in_combat() and self.find_treasure_icon() and self.walk_to_treasure_and_restart():
-            self._has_treasure = True
-            self.log_info('_has_treasure = True')
-            self.scroll_and_click_buttons()
+            self.handle_boss_restart_after_treasure()
 
     def in_realm_check(self, time_threshold):
         if not self._in_realm and time.time() - self._farm_start_time < time_threshold:
             self._in_realm = self.in_realm()
             if self._in_realm:
                 self.init_parameters()
-                self.log_info(f'in_realm: {self._in_realm}')
+                self.log_info(self.tr('in_realm: {_in_realm}').format(_in_realm=self._in_realm))
+
+    def teleport_to_boss_enabled(self):
+        return self.config.get('Teleport to Boss', 'No') != 'No'
+
+    def should_reteleport_after_farm_exception(self):
+        return self.teleport_to_boss_enabled() and self._teleport_walk_result == 'combat'
+
+    def teleport_to_configured_boss_and_prepare(self):
+        self._teleport_walk_result = None
+        try:
+            is_team = self.teleport_to_configured_boss()
+            if is_team:
+                walk_result = 'realm'
+                self._just_entered_boss_realm = True
+            else:
+                walk_result = self.walk_after_boss_teleport()
+        except Exception as e:
+            raise RuntimeError(self.tr('Teleport to boss failed')) from e
+
+        self._teleport_walk_result = walk_result
+        self._has_treasure = False
+        if walk_result == 'combat':
+            self._in_realm = False
+            self.treat_as_not_in_realm = True
+        elif walk_result == 'realm':
+            self._in_realm = True
+            self.treat_as_not_in_realm = False
+        else:
+            raise RuntimeError(self.tr('Teleport to boss failed'))
+        self.init_parameters()
+        self.log_info(self.tr('teleport_to_boss prepared as {walk_result}').format(walk_result=walk_result))
+
+    def teleport_to_configured_boss(self):
+        teleport_to_boss = self.config.get('Teleport to Boss', 'No')
+        self.ensure_main(time_out=180)
+        structure = None
+        if teleport_to_boss == 'Weekly Challenge':
+            feature = 'zhange'
+            serial_number = self.config.get('Which Weekly Boss to Teleport', 1)
+            total_number = self.total_weekly_number
+        elif teleport_to_boss == 'Boss Challenge':
+            feature = 'qiangdi'
+            serial_number = self.config.get('Which Boss Challenge to Teleport', 1)
+            total_number = self.total_boss_number
+        elif teleport_to_boss == 'Special Nightmare':
+            feature = 'mengyan'
+            serial_number = self.config.get('Which Special Nightmare to Teleport', 1)
+            structure = self.nightmare_structure
+            total_number = sum(structure)
+        else:
+            raise RuntimeError(self.tr('Unknown Teleport to Boss config: {teleport_to_boss}').format(teleport_to_boss=teleport_to_boss))
+
+        self.info_set('Teleport to Boss', f'{teleport_to_boss} {serial_number - 1}')
+        self.openF2Book('gray_book_boss')
+        self.open_boss_book(feature)
+        # special nightmares are listed after the nightmare nests
+        book_serial = serial_number + sum(structure[:-1]) if structure else serial_number
+        is_team = self.click_on_book_target(book_serial, total_number, structure)
+        if is_team:
+            if teleport_to_boss == 'Weekly Challenge':
+                self.click_configured_boss_level()
+                self.click_solo_challenge()
+            self.click_team_challenge()
+        else:
+            self.realm_entry_at_heal_point = False  # 传送到 boss 附近再走进本, 退本不会回到信标
+            self.wait_click_travel()
+        self.wait_in_team_and_world(time_out=120)
+        self.sleep(2)
+        return is_team
+
+    def walk_after_boss_teleport(self):
+        self.log_info(self.tr('walk after boss teleport until combat or F'))
+        result = self.walk_until_f_or_combat(time_out=20)
+        if result == 'combat':
+            return 'combat'
+        if result == 'f':
+            self.enter_configured_boss_realm_from_f()
+            return 'realm'
+        raise RuntimeError(self.tr('Teleport to boss failed'))
+
+    def walk_until_f_or_combat(self, direction='w', time_out=20):
+        if self.wait_until(lambda: self.in_combat(target=True) or self.in_combat() or self.find_f_with_text(),
+                           time_out=1.5, raise_if_not_found=False):
+            if self.in_combat(target=True) or self.in_combat():
+                return 'combat'
+            return 'f'
+
+        self.middle_click(after_sleep=0.2)
+        self.send_key_down(direction)
+        self.sleep(0.1)
+        self.mouse_down(key='right')
+        start = time.time()
+        try:
+            while time.time() - start < time_out:
+                if self.in_combat(target=True) or self.in_combat():
+                    return 'combat'
+                if self.find_f_with_text():
+                    return 'f'
+                self.middle_click(interval=0.5)
+                self.sleep(0.02)
+        finally:
+            self.send_key_up(direction)
+            self.sleep(0.1)
+            self.mouse_up(key='right')
+        raise RuntimeError(self.tr('Teleport to boss failed: can not walk to combat or F'))
+
+    def enter_configured_boss_realm_from_f(self):
+        if not self.wait_until(self.find_f_with_text, time_out=2, raise_if_not_found=False):
+            raise RuntimeError(self.tr('Teleport to boss failed: can not find F before entering realm'))
+        self.send_key('f', after_sleep=3)
+        self.click_configured_boss_level()
+        self.sleep(1)
+        self.click_solo_challenge()
+        self.click(0.908, 0.919, after_sleep=5)
+        self.wait_in_team_and_world(time_out=120)
+        self._in_realm = True
+        self.treat_as_not_in_realm = False
+        self._has_treasure = False
+        self._just_entered_boss_realm = True
+        self.init_parameters()
+
+    def click_configured_boss_level(self):
+        boss_level = str(self.config.get('Boss Level', '80'))
+        level_boxes = self.wait_ocr(0.030, 0.113, 0.323, 0.660, match=re.compile(re.escape(boss_level)),
+                                    raise_if_not_found=True, time_out=10, settle_time=1)
+        if isinstance(level_boxes, list):
+            level_box = level_boxes[0] if level_boxes else None
+        else:
+            level_box = level_boxes
+        if not level_box:
+            raise RuntimeError(self.tr('Can not find boss level {boss_level}').format(boss_level=boss_level))
+        self.click_box(level_box)
+
+    def click_solo_challenge(self):
+        self.click(0.880, 0.911, after_sleep=2)
+        # 结晶波片(含备用)不足时, 进队伍界面前会弹「无法获取奖励, 是否继续进入」;
+        # 勾选本次登录不再提示并确认, 刷声骸不需要领奖励. 弹窗点击后立即出现, 不弹时只多等 1 秒
+        self.wait_click_skip_dialog_confirm(time_out=1)
+
+    def handle_boss_restart_after_treasure(self):
+        self._has_treasure = True
+        self.log_info(self.tr('_has_treasure = True'))
+        if self.teleport_to_boss_enabled() and self._in_realm:
+            self.enter_configured_boss_realm_from_f()
+        else:
+            self.scroll_and_click_buttons()
 
     def manage_boss_parameters(self):
         boss = self.config.get('Boss')
@@ -190,11 +413,7 @@ class FarmEchoTask(WWOneTimeTask, BaseCombatTask):
                                         'Nameless Explorer')
         self.treat_as_not_in_realm = boss in ('Nightmare: Hecate')
         self.log_info(
-            f"profile: {boss} { {
-                'combat_wait_time': self.combat_wait_time,
-                'bypass_end_wait': self.bypass_end_wait,
-                'treat_as_not_in_realm': self.treat_as_not_in_realm
-            } }"
+            self.tr('profile: {boss} {settings}').format(boss=boss, settings={'combat_wait_time': self.combat_wait_time, 'bypass_end_wait': self.bypass_end_wait, 'treat_as_not_in_realm': self.treat_as_not_in_realm})
         )
 
     def manage_boss_interactions(self):
@@ -204,7 +423,7 @@ class FarmEchoTask(WWOneTimeTask, BaseCombatTask):
         if boss != 'Other':
             if boss in ('Lorelei'):
                 night_elapsed = time.time() - self.last_night_change
-                self.log_info(f"Night elapsed: {night_elapsed:.1f}s")
+                self.log_info(self.tr('Night elapsed: {night_elapsed:.1f}s').format(night_elapsed=night_elapsed))
                 if night_elapsed > 660:
                     self.change_time_to_night()
                     self.last_night_change = time.time()
@@ -224,7 +443,7 @@ class FarmEchoTask(WWOneTimeTask, BaseCombatTask):
                     self.teleport_to_nearest_boss()
                     self.sleep(2)
                 except Exception:
-                    self.log_info('Fenrico teleport_to_nearest_boss failed')
+                    self.log_info(self.tr('Fenrico teleport_to_nearest_boss failed'))
                     self.ensure_main()
                 self.run_until(lambda: self.find_treasure_icon() or self.in_combat() or self.find_f_with_text(), 'w',
                                time_out=5, target=True)
@@ -236,9 +455,11 @@ class FarmEchoTask(WWOneTimeTask, BaseCombatTask):
                 if not self.in_world():
                     self.log_debug('manage_boss_interactions Lady of the Sea not self.in_world()')
                     self.send_key('esc', after_sleep=0.5)
-                    self.wait_click_feature('confirm_btn_hcenter_vcenter', relative_x=-1, raise_if_not_found=True,
-                                            post_action=lambda: self.send_key('esc', after_sleep=1),
-                                            settle_time=1)
+                    self.wait_click_feature(
+                        ['confirm_btn_hcenter_vcenter', 'confirm_btn_highlight_hcenter_vcenter'],
+                        relative_x=-1, raise_if_not_found=True,
+                        post_action=lambda: self.send_key('esc', after_sleep=1),
+                        settle_time=1)
                     self.sleep(2)
                     self.wait_in_team_and_world(time_out=120)
                     self.sleep(2)
@@ -332,15 +553,14 @@ class FarmEchoTask(WWOneTimeTask, BaseCombatTask):
                 targets.extend(boxes)
                 box = max(targets, key=lambda box: box.confidence, default=None)
             if box is None:
-                raise Exception(f"boss not found")
+                raise Exception(self.tr('boss not found'))
         return box
 
     def teleport_to_nearest_boss(self):
         if self.aim_boss is not None:
-            self.log_info(f'teleport_to_nearest_boss {self.aim_boss}')
+            self.log_info(self.tr('teleport_to_nearest_boss {aim_boss}').format(aim_boss=self.aim_boss))
             self.ensure_main(time_out=180)
-            gray_book_boss = self.openF2Book("gray_book_all_monsters")
-            self.click_box(gray_book_boss, after_sleep=1)
+            self.openF2Book("gray_book_all_monsters")
             self.click(0.13, 0.14, after_sleep=0.5)
             self.input_text(self.aim_boss)
             self.click(0.39, 0.13, after_sleep=0.5)
@@ -348,25 +568,20 @@ class FarmEchoTask(WWOneTimeTask, BaseCombatTask):
             self.click(0.89, 0.92, after_sleep=1)
             self.click(0.89, 0.92)
             self.wait_in_team_and_world(time_out=30, raise_if_not_found=False)
-            self._correct_direction_after_teleport()
             return
         self.send_key('m', after_sleep=2)
 
+        boss = self.config.get('Boss')
+        if boss == 'Nameless Explorer':
+            self.click(0.06, 0.50, after_sleep=0.5)  # 无铭探索者图标在上层地图，切换到上层
+
         box = self.find_boss_check_mark()
 
-        self.log_info(f'teleport_to_nearest_boss {box}')
+        self.log_info(self.tr('teleport_to_nearest_boss {box}').format(box=box))
         if box:
             self.click_box(box)
             self.wait_click_travel()
             self.wait_in_team_and_world(time_out=30)
-        self._correct_direction_after_teleport()
-
-    def _correct_direction_after_teleport(self):
-        """传送到boss后修正朝向。某些boss传送点朝向与boss方向不一致，需要额外转向。"""
-        boss = self.config.get('Boss')
-        if boss == 'Nameless Explorer':  # 无铭探索者传送到boss后需要额外向左转90度
-            self.sleep(0.5)
-            self.turn_direction('a')
 
     def click_boss_octagon(self):
         # === 1. 读取图像 ===
@@ -431,7 +646,7 @@ class FarmEchoTask(WWOneTimeTask, BaseCombatTask):
 
         # 点击轮廓中心
         if best_match is None:
-            raise RuntimeError('Can not find the boss octagon on map')
+            raise RuntimeError(self.tr('Can not find the boss octagon on map'))
 
         x0, y0 = self.width_of_screen(0.3), self.height_of_screen(0.3)
         x, y, w, h = cv2.boundingRect(best_match)
@@ -441,7 +656,7 @@ class FarmEchoTask(WWOneTimeTask, BaseCombatTask):
 
     def teleport_to_octagon_boss(self):
         """传送到八边形Boss图标。"""
-        self.log_info('click m to open the map')
+        self.log_info(self.tr('click m to open the map'))
         self.send_key('m', after_sleep=2)
 
         self.click_boss_octagon()
@@ -452,7 +667,7 @@ class FarmEchoTask(WWOneTimeTask, BaseCombatTask):
                 self.click(pop_up, after_sleep=1)
                 travel = self.wait_feature('gray_teleport', raise_if_not_found=True, time_out=3)
         if not travel:
-            raise RuntimeError(f'Can not find the travel button')
+            raise RuntimeError(self.tr('Can not find the travel button'))
         self.click_box(travel, relative_x=1.5)
         self.wait_in_team_and_world(time_out=20)
         self.sleep(2)
@@ -464,7 +679,7 @@ class FarmEchoTask(WWOneTimeTask, BaseCombatTask):
             self.scroll_relative(0.5, 0.5, 1)
             self.sleep(0.2)
         while self.find_f_with_text() and not self.in_combat() and time.time() - start < 5:
-            self.log_info('scroll_and_click_buttons')
+            self.log_info(self.tr('scroll_and_click_buttons'))
             self.scroll_relative(0.5, 0.5, 1)
             self.sleep(0.2)
             self.send_key('f')
@@ -512,4 +727,11 @@ class FarmEchoTask(WWOneTimeTask, BaseCombatTask):
         if self.aim_boss is not None:
             logger.info(f'combat with {self.aim_boss}')
         else:
-            logger.info(f'boss_string is {find_boxes_by_name(texts, [re.compile(r'(?i)^L[Vv].*')])}')
+            logger.info(f"boss_string is {find_boxes_by_name(texts, [re.compile(r'(?i)^L[Vv].*')])}")
+
+
+from ok import run_task
+from config import config
+
+if __name__ == "__main__":
+    run_task(config, task=FarmEchoTask, debug=True)

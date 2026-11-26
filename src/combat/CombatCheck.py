@@ -1,9 +1,12 @@
 import re
 import time
 
+import cv2
+import numpy as np
+
 import win32api
 
-from ok import find_boxes_by_name, Logger, calculate_color_percentage
+from ok import find_boxes_by_name, Logger, calculate_color_percentage, TaskDisabledException
 from ok import find_color_rectangles, get_mask_in_color_range, is_pure_black
 from src import text_white_color
 from src.Labels import Labels
@@ -11,6 +14,16 @@ from src.char.Roccia import Roccia
 from src.task.BaseWWTask import BaseWWTask
 
 logger = Logger.get_logger(__name__)
+# 云游戏血条消失后仍视为战斗中的秒数, 之后才检查结束条件(声骸识别)
+CLOUD_HEALTH_LOST_GRACE = 3
+# 云游戏锁定图标: 锁定时骷髅外圈为金色, 未锁定为灰色。视频压缩后 has/no_target_cloud 模板分数只差约 0.01,
+# 只用模板定位图标(位置随角色技能栏布局变化), 再看图标内金色像素占比判断是否锁定。
+CLOUD_LOCK_SEARCH_BOX = (0.62, 0.85, 0.84, 0.95)
+CLOUD_LOCK_GOLD_RATIO = 0.02
+# 云游戏画面有串流延迟, 中键锁定后要等更久才能看到金圈, 点得太快会把刚锁定的目标又切掉
+CLOUD_RETARGET_INTERVAL = 0.8
+# 串流血条的渐变/压缩会让同一条血条仅约 60% 像素落在颜色范围内。
+CLOUD_HEALTH_BAR_FILL = 0.6
 
 
 class CombatCheck(BaseWWTask):
@@ -37,6 +50,7 @@ class CombatCheck(BaseWWTask):
         self.combat_end_condition = None
         self.has_lavitator = False
         self.target_enemy_error_notified = False
+        self._cloud_health_lost_at = 0
         self.cds = {
         }
         self.esc_count = 0
@@ -63,6 +77,7 @@ class CombatCheck(BaseWWTask):
     def do_reset_to_false(self):
         self.cds = {}
         self._in_combat = False
+        self.skip_combat_check = False
         self.boss_lv_mask = None
         self.esc_count = 0
         self.boss_lv_template = None
@@ -72,6 +87,7 @@ class CombatCheck(BaseWWTask):
         self.boss_lv_box = None
         self.boss_health = None
         self.boss_health_box = None
+        self._cloud_health_lost_at = 0
         self.last_in_realm_not_combat = 0
         self.has_lavitator = False
         self.can_break = False
@@ -79,22 +95,28 @@ class CombatCheck(BaseWWTask):
         return False
 
     def check_f_break(self):
+        if self.can_break:
+            return True
+        if self.find_one(Labels.f_break_full, threshold=0.92):
+            self.logger.debug('found f_break_full')
+            self.can_break = True
+            return True
         if not self.can_break and not self._in_liberation and time.time() - self.last_break_check_time > 1:
             self.last_break_check_time = time.time()
-            if self.find_one(Labels.f_break_full, threshold=0.9):
-                self.logger.debug('found f_break_full')
-                self.can_break = True
-                return True
             if self.find_one('f_break', box=self.box_of_screen(0.2, 0.2, 0.75,
-                                                               0.8), target_height=720):
+                                                               0.8, hcenter=True, vcenter=True), target_height=720):
                 if not self.is_pick_f():
                     self.can_break = True
                     return True
 
     def f_break(self):
         if self.can_break or self.check_f_break():
-            self.send_key('f', after_sleep=0.1)
-            self.can_break = False
+            start = time.time()
+            while time.time() - start < 0.5 or (time.time() - start < 5 and (self.can_break or self.check_f_break())):
+                self.send_key('f', after_sleep=0.1)
+                self.click(after_sleep=0.1)
+                self.can_break = False
+            return True
 
     def check_count_down(self):
         count_down_area = self.box_of_screen_scaled(3840, 2160, 1820, 266, 2100,
@@ -141,14 +163,21 @@ class CombatCheck(BaseWWTask):
                 if current_char.skip_combat_check():
                     return self.scene.set_in_combat()
             if not self.on_combat_check():
-                self.log_info('on_combat_check failed')
+                self.log_info(self.tr('on_combat_check failed'))
                 return self.reset_to_false(reason='on_combat_check failed')
             if self.has_target():
                 self.last_in_realm_not_combat = 0
                 return self.scene.set_in_combat()
+            has_health = self.check_health_bar()
+            if self.is_browser() and self.cloud_health_bar_grace(has_health):
+                # 云游戏: 未锁定但敌人血条仍在(或刚消失不久)即视为战斗中,
+                # 且要先于结束条件判断, 避免技能特效/血条闪烁让声骸识别误判战斗结束
+                self.last_in_realm_not_combat = 0
+                return self.scene.set_in_combat()
             if self.combat_end_condition is not None and self.combat_end_condition():
                 return self.reset_to_false(reason='end condition reached')
-            if self.target_enemy(wait=True):
+            retarget_timeout = 30 if has_health else self.target_enemy_time_out
+            if self.target_enemy(wait=True, time_out=retarget_timeout, check_health=has_health):
                 logger.debug(f'retarget enemy succeeded')
                 return self.scene.set_in_combat()
             if self.should_check_monthly_card() and self.handle_monthly_card():
@@ -157,6 +186,7 @@ class CombatCheck(BaseWWTask):
             return self.reset_to_false(reason='target enemy failed')
         else:
             from src.task.AutoCombatTask import AutoCombatTask
+            chars_loaded = self.load_chars()
             has_target = self.has_target()
             if not has_target and target:
                 self.log_debug('try target')
@@ -167,20 +197,22 @@ class CombatCheck(BaseWWTask):
                 if not has_target and not self.target_enemy(wait=True):
                     if not self.target_enemy_error_notified:
                         self.target_enemy_error_notified = True
-                        self.log_error('Target enemy failed, please disable Nvidia/AMD Filter or Sharpening!',
+                        self.log_error(self.tr('Target enemy failed, please disable Nvidia/AMD Filter or Sharpening!'),
                                        notify=True)
                     return False
                 self.has_lavitator = self.find_one('edge_levitator', threshold=0.65)
-                self.log_info(f'enter combat {self.has_lavitator}')
-                self._in_combat = self.load_chars()
+                self.log_info(self.tr('enter combat {has_lavitator}').format(has_lavitator=self.has_lavitator))
+                self._in_combat = chars_loaded or self.load_chars()
                 return self._in_combat
 
     def in_combat(self, target=False):
         self.in_sleep_check = True
         try:
             return self.do_check_in_combat(target)
+        except TaskDisabledException:
+            raise
         except Exception as e:
-            logger.error(f'do_check_in_combat: {e}')
+            logger.error(f'do_check_in_combat:', e)
         finally:
             self.in_sleep_check = False
 
@@ -204,7 +236,7 @@ class CombatCheck(BaseWWTask):
             self.send_key_down(self.key_config.get('Wheel Key'))
             self.sleep(0.4)
         if self.in_team()[0]:
-            self.log_info('can not open wheel')
+            self.log_info(self.tr('can not open wheel'))
             self.send_key_up(self.key_config.get('Wheel Key'))
             self.sleep(0.1)
             return False
@@ -249,11 +281,17 @@ class CombatCheck(BaseWWTask):
             no_name += '_169'
         return has_name, no_name
 
+    def allow_target_box_short_combat_check(self):
+        if hasattr(self, 'get_current_char') and (current_char := self.get_current_char(raise_exception=False)):
+            return getattr(current_char, 'target_box_short_combat_check', False)
+        return False
+
     def has_target(self, double_check=False):
+        if self.is_browser():
+            return self.cloud_has_target()
         threshold = 0.6
         has_name, no_name = self.get_target_names()
-        scale = 1.2 if self.is_browser() else 1.1
-        best = self.find_best_match_in_box(self.get_box_by_name(has_name).scale(scale), [has_name, no_name],
+        best = self.find_best_match_in_box(self.get_box_by_name(has_name).scale(1.1), [has_name, no_name],
                                            threshold=threshold)
         if not best:
             best = self.find_best_match_in_box(self.get_box_by_name('box_target_enemy_long'),
@@ -262,6 +300,9 @@ class CombatCheck(BaseWWTask):
         if not best:
             best = self.find_best_match_in_box(self.get_box_by_name('target_box_long2'), [has_name, no_name],
                                                threshold=threshold)
+        if not best and self.allow_target_box_short_combat_check() and self.find_best_match_in_box(
+                self.get_box_by_name('target_box_short'), [has_name, no_name], threshold=threshold):
+            return True
 
         if not best:
             best = self.find_best_match_in_box(self.get_box_by_name(has_name).scale(1.1, 2.0),
@@ -279,20 +320,65 @@ class CombatCheck(BaseWWTask):
                     return self.has_target(double_check=True)
         return best and best.name == has_name
 
-    def target_enemy(self, wait=True):
+    def cloud_health_bar_grace(self, has_health, grace=CLOUD_HEALTH_LOST_GRACE):
+        """云游戏: 血条可见, 或消失未超过 grace 秒(低血量/特效/压缩导致的闪烁), 返回 True。"""
+        now = time.time()
+        if has_health:
+            self._cloud_health_lost_at = 0
+            return True
+        if not self._cloud_health_lost_at:
+            self._cloud_health_lost_at = now
+        return now - self._cloud_health_lost_at < grace
+
+    def cloud_lock_icon_gold_ratio(self):
+        """云游戏: 定位锁定图标, 返回其中金色像素占比; 找不到图标返回 None。"""
+        icon = self.find_best_match_in_box(self.box_of_screen(*CLOUD_LOCK_SEARCH_BOX), list(self.get_target_names()),
+                                           threshold=0.6)
+        if not icon or self.frame is None:
+            return None
+        crop = self.frame[icon.y:icon.y + icon.height, icon.x:icon.x + icon.width]
+        if crop.size == 0:
+            return None
+        gold = cv2.inRange(cv2.cvtColor(crop, cv2.COLOR_BGR2HSV), (15, 90, 150), (35, 255, 255))
+        return np.count_nonzero(gold) / gold.size
+
+    def cloud_has_target(self):
+        """云游戏: 锁定图标外圈为金色即已锁定。"""
+        ratio = self.cloud_lock_icon_gold_ratio()
+        return ratio is not None and ratio >= CLOUD_LOCK_GOLD_RATIO
+
+    def target_visible(self):
+        """PC 看锁定图标; 云游戏锁定图标或敌人血条(如 boss 入场后出现)任一可见即可。"""
+        if self.is_browser():
+            return self.has_target() or self.check_health_bar()
+        return self.has_target()
+
+    def target_enemy(self, wait=True, time_out=None, check_health=False):
         if not wait:
             self.middle_click()
         else:
-            if self.has_target():
+            if self.target_visible():
                 return True
             else:
-                logger.info(f'target lost try retarget {self.target_enemy_time_out}')
+                timeout = self.target_enemy_time_out if time_out is None else time_out
+                logger.info(f'target lost try retarget {timeout}')
                 start = time.time()
-                while time.time() - start < self.target_enemy_time_out:
-                    self.middle_click(interval=0.2)
-                    if self.has_target():
+                health_lost_start = None
+                while time.time() - start < timeout:
+                    self.middle_click(interval=CLOUD_RETARGET_INTERVAL if self.is_browser() else 0.2)
+                    if self.target_visible():
                         return True
                     self.next_frame()
+                    if check_health:
+                        if not self.check_health_bar():
+                            if health_lost_start is None:
+                                health_lost_start = time.time()
+                            elif time.time() - health_lost_start > 1.2:
+                                logger.info('health bar disappeared during retarget')
+                                return False
+                        else:
+                            health_lost_start = None
+                return False
 
     def has_health_bar(self):
         if self._in_combat:
@@ -304,14 +390,22 @@ class CombatCheck(BaseWWTask):
             max_height = min_height * 3
             min_width = self.width_of_screen(100 / 3840)
 
-        boxes = find_color_rectangles(self.frame, enemy_health_color_red, min_width, min_height, max_height=max_height)
+        browser = self.is_browser()
+        boxes = find_color_rectangles(self.frame, enemy_health_color_red, min_width, min_height,
+                                       max_height=max_height, threshold=CLOUD_HEALTH_BAR_FILL if browser else 0.95)
+        if browser:
+            # 放宽颜色填充后仍要求横向条形, 排除伤害数字和零散红色特效。
+            boxes = [box for box in boxes if box.width >= box.height * 3]
 
         if len(boxes) > 0:
             self.draw_boxes('enemy_health_bar_red', boxes, color='blue')
             return True
         else:
+            # 云游戏视频压缩会让少量血条像素偏离颜色范围, 放宽填充比例
             boxes = find_color_rectangles(self.frame, boss_health_color, min_width, min_height * 1.3,
-                                          box=self.box_of_screen(1269 / 3840, 58 / 2160, 2533 / 3840, 200 / 2160))
+                                          box=self.box_of_screen(1269 / 3840, 58 / 2160, 2533 / 3840, 200 / 2160,
+                                                                 hcenter=True, vcenter=True),
+                                          threshold=0.85 if self.is_browser() else 0.95)
             if len(boxes) == 1:
                 self.boss_health_box = boxes[0]
                 self.boss_health_box.width = 10
